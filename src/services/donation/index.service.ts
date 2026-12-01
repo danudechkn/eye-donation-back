@@ -216,58 +216,93 @@ export class DonationIndexService {
         const selectedYear = query?.year && query.year !== "all" ? parseInt(String(query.year), 10) : undefined;
         const selectedMonth = query?.month && query.month !== "all" ? parseInt(String(query.month), 10) : undefined;
 
-        const where: any = {};
+        const rawStart =
+            typeof query?.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(query.startDate.trim())
+                ? query.startDate.trim()
+                : undefined;
+        const rawEnd =
+            typeof query?.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(query.endDate.trim())
+                ? query.endDate.trim()
+                : undefined;
 
-        // รองรับการ filter ช่วงวันที่ (ดูตาม fristtime เป็นหลัก หากไม่มีให้ดู createdAt)
-        if (query?.startDate && query?.endDate) {
-            where[Op.or] = [
-                {
-                    fristtime: {
-                        [Op.between]: [new Date(`${query.startDate} 00:00:00`), new Date(`${query.endDate} 23:59:59`)],
-                    },
-                },
-                {
-                    [Op.and]: [
-                        { fristtime: null },
-                        {
-                            createdAt: {
-                                [Op.between]: [new Date(`${query.startDate} 00:00:00`), new Date(`${query.endDate} 23:59:59`)],
-                            },
-                        },
-                    ],
-                },
-            ];
+        let startDateStr = rawStart || rawEnd;
+        let endDateStr = rawEnd || rawStart;
+        if (startDateStr && endDateStr && startDateStr > endDateStr) {
+            const tmp = startDateStr;
+            startDateStr = endDateStr;
+            endDateStr = tmp;
         }
 
         const allCases = await db.DonorCase.findAll({
-            where,
             order: [
                 ["fristtime", "ASC"],
                 ["createdAt", "ASC"],
             ],
         });
 
-        // ฟังก์ชันช่วยดึงวันที่จากเคส
-        const getCaseDate = (c: any): Date | null => {
+        const pad2 = (n: number) => String(n).padStart(2, "0");
+
+        // ฟังก์ชันช่วยแตกปี-เดือน-วัน จากเคส (ดูตาม fristtime เป็นหลัก หากไม่มีให้ดู createdAt)
+        const getCaseDateParts = (c: any): { year: number; month: number; day: number; dateStr: string; ymKey: string } | null => {
             const raw = c.fristtime || c.createdAt;
             if (!raw) return null;
+
+            if (typeof raw === "string" && !raw.endsWith("Z")) {
+                const match = raw.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+                if (match) {
+                    const y = parseInt(match[1], 10);
+                    const m = parseInt(match[2], 10);
+                    const d = parseInt(match[3], 10);
+                    if (y && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                        const mStr = pad2(m);
+                        const dStr = pad2(d);
+                        return {
+                            year: y,
+                            month: m,
+                            day: d,
+                            dateStr: `${y}-${mStr}-${dStr}`,
+                            ymKey: `${y}-${mStr}`,
+                        };
+                    }
+                }
+            }
+
             const d = new Date(raw);
-            return isNaN(d.getTime()) ? null : d;
+            if (isNaN(d.getTime())) return null;
+            const y = d.getFullYear();
+            const m = d.getMonth() + 1;
+            const day = d.getDate();
+            const mStr = pad2(m);
+            const dStr = pad2(day);
+            return {
+                year: y,
+                month: m,
+                day,
+                dateStr: `${y}-${mStr}-${dStr}`,
+                ymKey: `${y}-${mStr}`,
+            };
         };
 
-        // กรองเคสสำหรับ Summary, Funnel และ Breakdown ตามปี/เดือนที่เลือก
+        // กรองเคสสำหรับ Summary, Funnel และ Breakdown ตามช่วงวันที่ หรือ ปี/เดือนที่เลือก
         let targetCases = allCases;
-        if (selectedYear) {
+        if (startDateStr && endDateStr) {
             targetCases = targetCases.filter((c: any) => {
-                const d = getCaseDate(c);
-                return d ? d.getFullYear() === selectedYear : false;
+                const parts = getCaseDateParts(c);
+                return parts ? parts.dateStr >= startDateStr! && parts.dateStr <= endDateStr! : false;
             });
-        }
-        if (selectedMonth) {
-            targetCases = targetCases.filter((c: any) => {
-                const d = getCaseDate(c);
-                return d ? (d.getMonth() + 1) === selectedMonth : false;
-            });
+        } else {
+            if (selectedYear) {
+                targetCases = targetCases.filter((c: any) => {
+                    const parts = getCaseDateParts(c);
+                    return parts ? parts.year === selectedYear : false;
+                });
+            }
+            if (selectedMonth) {
+                targetCases = targetCases.filter((c: any) => {
+                    const parts = getCaseDateParts(c);
+                    return parts ? parts.month === selectedMonth : false;
+                });
+            }
         }
 
         // Helper functions รองรับทั้ง options.id จาก seeder และ options.value ปกติ
@@ -346,28 +381,22 @@ export class DonationIndexService {
                 zero_eye: targetCases.filter((c: any) => getEyeCount(c) === 0).length,
             },
         };
-        // 4. แนวโน้มรายเดือน (ส่งทุกเดือนที่มีในระบบ และครบทั้ง 12 เดือนของทุกปี เพื่อให้หน้าบ้าน filter เองได้)
+        // 4. แนวโน้มรายเดือนและรายวัน (รองรับทั้งโหมดรายปี 12 เดือน, รายเดือนแบบรายวัน 1-31, และช่วงวันที่กำหนดเอง)
         const thaiMonths = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
-
-        const getYearMonth = (dateVal: any): { key: string; year: number; month: number } | null => {
-            if (!dateVal) return null;
-            if (typeof dateVal === "string") {
-                const match = dateVal.match(/^(\d{4})-(\d{2})/);
-                if (match) {
-                    const y = parseInt(match[1], 10);
-                    const m = parseInt(match[2], 10);
-                    if (y && m >= 1 && m <= 12) {
-                        return { key: `${y}-${match[2]}`, year: y, month: m };
-                    }
-                }
-            }
-            const d = new Date(dateVal);
-            if (isNaN(d.getTime())) return null;
-            const y = d.getFullYear();
-            const m = d.getMonth() + 1;
-            const key = `${y}-${String(m).padStart(2, "0")}`;
-            return { key, year: y, month: m };
-        };
+        const thaiFullMonths = [
+            "มกราคม",
+            "กุมภาพันธ์",
+            "มีนาคม",
+            "เมษายน",
+            "พฤษภาคม",
+            "มิถุนายน",
+            "กรกฎาคม",
+            "สิงหาคม",
+            "กันยายน",
+            "ตุลาคม",
+            "พฤศจิกายน",
+            "ธันวาคม",
+        ];
 
         const now = new Date();
         const currentYear = now.getFullYear();
@@ -375,10 +404,9 @@ export class DonationIndexService {
 
         // รวบรวมปีทั้งหมดจากเคส เพื่อให้มีโครงเดือนครบทุกปีที่มีข้อมูล
         allCases.forEach((c: any) => {
-            const dateVal = c.fristtime || c.createdAt;
-            const ym = getYearMonth(dateVal);
-            if (ym) {
-                yearsSet.add(ym.year);
+            const parts = getCaseDateParts(c);
+            if (parts) {
+                yearsSet.add(parts.year);
             }
         });
 
@@ -402,7 +430,7 @@ export class DonationIndexService {
         // สร้างโครงให้ครบทั้ง 12 เดือน (ม.ค. - ธ.ค.) สำหรับทุกปี
         sortedYears.forEach((year) => {
             for (let m = 1; m <= 12; m++) {
-                const monthStr = String(m).padStart(2, "0");
+                const monthStr = pad2(m);
                 const key = `${year}-${monthStr}`;
                 const label = thaiMonths[m - 1];
                 monthlyMap.set(key, {
@@ -423,20 +451,17 @@ export class DonationIndexService {
         });
 
         allCases.forEach((c: any) => {
-            // ใช้ fristtime (วันเวลาที่บันทึก/รับแจ้งเคส) เป็นหลัก หากไม่มีให้ใช้ createdAt
-            const dateVal = c.fristtime || c.createdAt;
-            if (!dateVal) return;
-            const ym = getYearMonth(dateVal);
-            if (!ym) return;
+            const parts = getCaseDateParts(c);
+            if (!parts) return;
 
-            let item = monthlyMap.get(ym.key);
+            let item = monthlyMap.get(parts.ymKey);
             if (!item) {
-                const monthStr = String(ym.month).padStart(2, "0");
-                const label = thaiMonths[ym.month - 1] || monthStr;
+                const monthStr = pad2(parts.month);
+                const label = thaiMonths[parts.month - 1] || monthStr;
                 item = {
-                    month: ym.key,
-                    year: ym.year,
-                    month_num: ym.month,
+                    month: parts.ymKey,
+                    year: parts.year,
+                    month_num: parts.month,
                     label,
                     month_name: label,
                     cases: 0,
@@ -447,7 +472,7 @@ export class DonationIndexService {
                     eyes_collected: 0,
                     donors: 0,
                 };
-                monthlyMap.set(ym.key, item);
+                monthlyMap.set(parts.ymKey, item);
             }
 
             const eyeCount = getEyeCount(c);
@@ -469,10 +494,153 @@ export class DonationIndexService {
         const yearTrends = allTrends.filter((m) => m.year === activeYear);
         const monthly_trends = yearTrends.length > 0 ? yearTrends : allTrends;
 
+        // สร้าง trend_series แบบยืดหยุ่นตามโหมดที่เลือก (รายวัน / รายเดือน)
+        interface TrendBucket {
+            key: string;
+            label: string;
+            full_label: string;
+            cases: number;
+            consented: number;
+            eyes_collected: number;
+            donors: number;
+        }
+
+        let trend_granularity: "day" | "month" = "month";
+        const trendBucketMap = new Map<string, TrendBucket>();
+
+        if (startDateStr && endDateStr) {
+            const [sy, sm, sd] = startDateStr.split("-").map(Number);
+            const [ey, em, ed] = endDateStr.split("-").map(Number);
+            const startUtc = Date.UTC(sy, sm - 1, sd);
+            const endUtc = Date.UTC(ey, em - 1, ed);
+            const diffDays = Math.max(1, Math.round((endUtc - startUtc) / 86400000) + 1);
+
+            if (diffDays <= 62) {
+                trend_granularity = "day";
+                const sameYear = sy === ey;
+                for (let t = startUtc; t <= endUtc; t += 86400000) {
+                    const dt = new Date(t);
+                    const y = dt.getUTCFullYear();
+                    const m = dt.getUTCMonth() + 1;
+                    const d = dt.getUTCDate();
+                    const key = `${y}-${pad2(m)}-${pad2(d)}`;
+                    const shortYear = String(y + 543).slice(-2);
+                    const label = sameYear
+                        ? `${d} ${thaiMonths[m - 1]}`
+                        : `${d} ${thaiMonths[m - 1]} ${shortYear}`;
+                    const full_label = `วันที่ ${d} ${thaiFullMonths[m - 1]} พ.ศ. ${y + 543}`;
+                    trendBucketMap.set(key, {
+                        key,
+                        label,
+                        full_label,
+                        cases: 0,
+                        consented: 0,
+                        eyes_collected: 0,
+                        donors: 0,
+                    });
+                }
+
+                targetCases.forEach((c: any) => {
+                    const parts = getCaseDateParts(c);
+                    if (!parts) return;
+                    const bucket = trendBucketMap.get(parts.dateStr);
+                    if (!bucket) return;
+                    const eyeCount = getEyeCount(c);
+                    bucket.cases += 1;
+                    if (isNegotiateSucc(c)) bucket.consented += 1;
+                    bucket.eyes_collected += eyeCount;
+                    if (eyeCount > 0) bucket.donors += 1;
+                });
+            } else {
+                trend_granularity = "month";
+                const sameYear = sy === ey;
+                let curY = sy;
+                let curM = sm;
+                while (curY < ey || (curY === ey && curM <= em)) {
+                    const key = `${curY}-${pad2(curM)}`;
+                    const shortYear = String(curY + 543).slice(-2);
+                    const label = sameYear
+                        ? thaiMonths[curM - 1]
+                        : `${thaiMonths[curM - 1]} ${shortYear}`;
+                    const full_label = `${thaiFullMonths[curM - 1]} พ.ศ. ${curY + 543}`;
+                    trendBucketMap.set(key, {
+                        key,
+                        label,
+                        full_label,
+                        cases: 0,
+                        consented: 0,
+                        eyes_collected: 0,
+                        donors: 0,
+                    });
+                    curM += 1;
+                    if (curM > 12) {
+                        curM = 1;
+                        curY += 1;
+                    }
+                }
+
+                targetCases.forEach((c: any) => {
+                    const parts = getCaseDateParts(c);
+                    if (!parts) return;
+                    const bucket = trendBucketMap.get(parts.ymKey);
+                    if (!bucket) return;
+                    const eyeCount = getEyeCount(c);
+                    bucket.cases += 1;
+                    if (isNegotiateSucc(c)) bucket.consented += 1;
+                    bucket.eyes_collected += eyeCount;
+                    if (eyeCount > 0) bucket.donors += 1;
+                });
+            }
+        } else if (selectedMonth && selectedMonth >= 1 && selectedMonth <= 12) {
+            trend_granularity = "day";
+            const daysInMonth = new Date(activeYear, selectedMonth, 0).getDate();
+            for (let d = 1; d <= daysInMonth; d++) {
+                const key = `${activeYear}-${pad2(selectedMonth)}-${pad2(d)}`;
+                trendBucketMap.set(key, {
+                    key,
+                    label: `${d}`,
+                    full_label: `วันที่ ${d} ${thaiFullMonths[selectedMonth - 1]} พ.ศ. ${activeYear + 543}`,
+                    cases: 0,
+                    consented: 0,
+                    eyes_collected: 0,
+                    donors: 0,
+                });
+            }
+
+            targetCases.forEach((c: any) => {
+                const parts = getCaseDateParts(c);
+                if (!parts) return;
+                const bucket = trendBucketMap.get(parts.dateStr);
+                if (!bucket) return;
+                const eyeCount = getEyeCount(c);
+                bucket.cases += 1;
+                if (isNegotiateSucc(c)) bucket.consented += 1;
+                bucket.eyes_collected += eyeCount;
+                if (eyeCount > 0) bucket.donors += 1;
+            });
+        } else {
+            trend_granularity = "month";
+            for (let m = 1; m <= 12; m++) {
+                const key = `${activeYear}-${pad2(m)}`;
+                const fromMonthly = monthlyMap.get(key);
+                trendBucketMap.set(key, {
+                    key,
+                    label: thaiMonths[m - 1],
+                    full_label: `${thaiFullMonths[m - 1]} พ.ศ. ${activeYear + 543}`,
+                    cases: fromMonthly?.cases ?? 0,
+                    consented: fromMonthly?.consented ?? 0,
+                    eyes_collected: fromMonthly?.eyes_collected ?? 0,
+                    donors: fromMonthly?.donors ?? 0,
+                });
+            }
+        }
+
+        const trend_series = Array.from(trendBucketMap.values());
+
         // 5. สรุปเหตุผลที่ปฏิเสธ / จัดเก็บไม่ได้ (Top Reasons เพื่อการพัฒนาคุณภาพ CQI)
         const countReasons = (field: string) => {
             const counts: Record<string, number> = {};
-            allCases.forEach((c: any) => {
+            targetCases.forEach((c: any) => {
                 const reason = c[field]?.trim();
                 if (reason) {
                     counts[reason] = (counts[reason] || 0) + 1;
@@ -495,6 +663,8 @@ export class DonationIndexService {
             funnel,
             breakdown,
             monthly_trend: monthly_trends,
+            trend_series,
+            trend_granularity,
             available_years: sortedYears,
             top_reasons,
         };

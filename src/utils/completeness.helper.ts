@@ -124,11 +124,6 @@ export class CompletenessHelper {
           missing.push("เหตุผลที่ไม่ยินยอมบริจาค (commentnonnego)");
         }
       }
-    } else if (negotiateVal === 2) {
-      // ไม่ได้เจรจา
-      if (!data.commentnonnego || String(data.commentnonnego).trim() === "") {
-        missing.push("เหตุผลที่ไม่ได้เจรจา (commentnonnego)");
-      }
     }
 
     // ตรวจสอบผู้บันทึกและวันเวลา
