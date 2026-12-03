@@ -9,12 +9,14 @@
 # https://github.com/docker/awesome-compose
 services:
   server:
+    env_file:
+      - .env
     build:
       context: .
     environment:
       NODE_ENV: production
     ports:
-      - 4100:4100
+      - 3002:3002
 
 # The commented out section below is an example of how to define a PostgreSQL
 # database that your application can use. `depends_on` tells Docker Compose to
@@ -48,4 +50,3 @@ services:
 # secrets:
 #   db-password:
 #     file: db/password.txt
-
