@@ -13,6 +13,15 @@ const sequelizePpk = new Sequelize(
     dialect: dbDialect,
     port: Number(process.env.PORTPPK || process.env.DBPPK_PORT) || 3306,
     logging: false,
+    dialectOptions: {
+      connectTimeout: 3000,
+    },
+    pool: {
+      max: 5,
+      min: 0,
+      acquire: 5000,
+      idle: 10000,
+    },
   }
 );
 

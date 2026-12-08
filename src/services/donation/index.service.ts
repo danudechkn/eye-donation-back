@@ -6,6 +6,34 @@ import { DateHelper } from "../pat/helpers/date.helper";
 import { CompletenessHelper } from "../../utils/completeness.helper";
 
 export class DonationIndexService {
+    // Circuit breaker: หากฐาน HIS (dbPPK) เชื่อมต่อไม่ได้ ให้ข้ามการยิงซ้ำชั่วคราว 60 วินาที เพื่อไม่ให้หน้าเว็บค้างรอ timeout
+    private static ppkUnavailableUntil = 0;
+
+    private static isPpkTemporarilySkipped(): boolean {
+        return Date.now() < this.ppkUnavailableUntil;
+    }
+
+    private static markPpkUnavailable(err: any, context: string) {
+        this.ppkUnavailableUntil = Date.now() + 60_000;
+        console.warn(`[DonationIndexService] dbPPK unavailable (${context}), skipping HIS lookup for 60s:`, err?.message || err);
+    }
+
+    private static withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+        return new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`dbPPK query timeout after ${ms}ms`)), ms);
+            promise.then(
+                (val) => {
+                    clearTimeout(timer);
+                    resolve(val);
+                },
+                (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            );
+        });
+    }
+
     static async index(query: any) {
         const { search } = query;
         const limit = Number(query.limit) || 10;
@@ -33,15 +61,24 @@ export class DonationIndexService {
                 });
             }
 
-            const matchingPats = await dbPPK.Pat.findAll({
-                where: {
-                    [Op.or]: patWhereConditions,
-                },
-                attributes: ["hn"],
-                raw: true,
-            });
+            if (!this.isPpkTemporarilySkipped()) {
+                try {
+                    const matchingPats = await this.withTimeout<any[]>(
+                        dbPPK.Pat.findAll({
+                            where: {
+                                [Op.or]: patWhereConditions,
+                            },
+                            attributes: ["hn"],
+                            raw: true,
+                        }),
+                        2500
+                    );
 
-            matchedHnsFromPat = matchingPats.map((p: any) => String(p.hn));
+                    matchedHnsFromPat = matchingPats.map((p: any) => String(p.hn));
+                } catch (ppkSearchErr: any) {
+                    this.markPpkUnavailable(ppkSearchErr, "search");
+                }
+            }
         }
 
         const where: any = {};
@@ -104,41 +141,61 @@ export class DonationIndexService {
             };
         }
 
-        // ดึงเฉพาะ hn ออกมาเพื่อไปหาข้อมูลคนไข้ใน PPK
-        const patientHns = dataForm.map((item: any) => item.hn);
+        // ดึงเฉพาะ hn ของเคสที่ยังขาดข้อมูลผู้ป่วย (fullname / cid / deathtext / icd10) เพื่อไปหาเพิ่มจาก PPK
+        const missingHisHns = Array.from(
+            new Set(
+                dataForm
+                    .map((item: any) => (item.toJSON ? item.toJSON() : item))
+                    .filter((raw: any) => !raw.fullname || !raw.cid || !raw.deathtext || !raw.icd10)
+                    .map((raw: any) => raw.hn)
+                    .filter(Boolean)
+            )
+        );
 
-        // 2. ดึงข้อมูลผู้ป่วยและข้อมูลการเสียชีวิตจาก PPK ขนานกันแบบ Parallel เพื่อความเร็วสูงสุด
-        const [patDeadRecords, patRecords] = await Promise.all([
-            dbPPK.PatDead.findAll({
-                where: { hn: patientHns },
-                include: [
-                    {
-                        model: dbPPK.Pat,
-                        as: "patient",
-                        required: false,
-                    },
-                    {
-                        model: dbPPK.PatAdmit,
-                        as: "admission",
-                        required: false,
-                        attributes: ["an", "dischargedate"],
-                    },
-                ],
-                raw: true,
-                nest: true,
-            }),
-            dbPPK.Pat.findAll({
-                where: { hn: patientHns },
-                attributes: [
-                    "hn",
-                    "prename",
-                    "firstname",
-                    "lastname",
-                    "citizencardno",
-                ],
-                raw: true,
-            }),
-        ]);
+        // 2. ดึงข้อมูลผู้ป่วยและข้อมูลการเสียชีวิตจาก PPK เฉพาะเคสที่ยังขาดข้อมูล (พร้อม timeout 2.5s และ fallback หาก HIS เชื่อมต่อไม่ได้)
+        let patDeadRecords: any[] = [];
+        let patRecords: any[] = [];
+
+        if (missingHisHns.length > 0 && !this.isPpkTemporarilySkipped()) {
+            try {
+                [patDeadRecords, patRecords] = await this.withTimeout(
+                    Promise.all([
+                        dbPPK.PatDead.findAll({
+                            where: { hn: missingHisHns },
+                            include: [
+                                {
+                                    model: dbPPK.Pat,
+                                    as: "patient",
+                                    required: false,
+                                },
+                                {
+                                    model: dbPPK.PatAdmit,
+                                    as: "admission",
+                                    required: false,
+                                    attributes: ["an", "dischargedate"],
+                                },
+                            ],
+                            raw: true,
+                            nest: true,
+                        }),
+                        dbPPK.Pat.findAll({
+                            where: { hn: missingHisHns },
+                            attributes: [
+                                "hn",
+                                "prename",
+                                "firstname",
+                                "lastname",
+                                "citizencardno",
+                            ],
+                            raw: true,
+                        }),
+                    ]),
+                    2500
+                );
+            } catch (ppkErr: any) {
+                this.markPpkUnavailable(ppkErr, "index");
+            }
+        }
 
         // 3. นำ dataForm มา loop เพื่อประกอบข้อมูลกับ HIS ให้ครบถ้วน
         const result = dataForm.map((form: any) => {
